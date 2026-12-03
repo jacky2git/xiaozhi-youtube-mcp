@@ -1,0 +1,18 @@
+FROM python:3.12-slim
+
+ENV PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ENV PIP_TRUSTED_HOST=mirrors.aliyun.com
+ENV PIP_DEFAULT_TIMEOUT=120
+ENV PIP_RETRIES=10
+
+# 同时固定 mcp2xiaozhi 和 mcp 的版本
+RUN pip install --no-cache-dir \
+    --extra-index-url https://pypi.org/simple \
+    "mcp2xiaozhi==0.2.1" \
+    "mcp==1.30.0"
+
+WORKDIR /app
+
+COPY mcp_config.json /app/mcp_config.json
+
+CMD ["mcp2xiaozhi", "run", "youtube"]

@@ -1,0 +1,27 @@
+services:
+  youtube-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: xiaozhi-youtube-mcp
+    ports:
+      - "8090:8090"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  mcp-bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile.bridge
+    container_name: xiaozhi-mcp-bridge
+    depends_on:
+      youtube-mcp:
+        condition: service_healthy
+    environment:
+      - MCP_ENDPOINT=${MCP_ENDPOINT}
+    restart: unless-stopped

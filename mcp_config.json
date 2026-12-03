@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "youtube": {
+      "type": "sse",
+      "url": "http://192.168.8.188:8090/mcp"
+    }
+  }
+}

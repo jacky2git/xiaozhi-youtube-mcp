@@ -1,0 +1,20 @@
+FROM python:3.12-slim
+
+# 安装 ffmpeg（yt-dlp 合并/转码音频时必需）
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# 先复制依赖清单，利用 Docker 层缓存加速构建
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# 复制应用代码
+COPY server.py .
+
+EXPOSE 8090
+
+# 以 SSE 模式启动 FastAPI + MCP
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8090"]
