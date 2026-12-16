@@ -2,20 +2,35 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-import subprocess, json, re, threading, tempfile, os, glob, html
+import subprocess, json, re, threading, tempfile, os, glob, html, time
 from fastapi_mcp import FastApiMCP  # 新增导入
 
-app = FastAPI(title="XiaoZhi YouTube Server", version="0.3.0")
+app = FastAPI(title="XiaoZhi YouTube Server", version="0.4.0")
+
+# Alarm scheduling + TTS (see alarm_server.py). Routes must be registered
+# before FastApiMCP wraps the app so alarm_* become MCP tools.
+from alarm_server import router as alarm_router, start_alarm_scheduler
+app.include_router(alarm_router)
+start_alarm_scheduler()
 
 # --- 原有代码（保持不变）---
 state = {"current": None, "queue": [], "paused": False}
 lock = threading.Lock()
 
-def run_ytdlp(args):
+def run_ytdlp(args, timeout=90):
     cmd = ["yt-dlp", "--no-warnings", "--no-playlist", "--js-runtimes", "deno"] + args
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"yt-dlp timed out after {timeout}s: {args}", flush=True)
+        raise HTTPException(status_code=504, detail=f"yt-dlp timed out after {timeout}s")
+    except FileNotFoundError as exc:
+        print(f"yt-dlp/deno missing: {exc}", flush=True)
+        raise HTTPException(status_code=500, detail=f"yt-dlp/deno missing: {exc}")
     if p.returncode:
-        raise HTTPException(status_code=502, detail=(p.stderr or p.stdout or "yt-dlp error")[-1500:])
+        detail = (p.stderr or p.stdout or "yt-dlp error")[-1500:]
+        print(f"yt-dlp failed rc={p.returncode}: {detail}", flush=True)
+        raise HTTPException(status_code=502, detail=detail)
     return p.stdout
 
 def valid_id(video_id):
@@ -95,7 +110,7 @@ def choose_subtitle_track(info):
 
 @app.get("/")
 def root():
-    return {"service":"XiaoZhi YouTube Server", "version":"0.3.0", "mcp_sse":"/sse", "docs":"/docs"}
+    return {"service":"XiaoZhi YouTube Server", "version":"0.4.0", "mcp_sse":"/sse", "docs":"/docs", "alarms":"/alarm/list"}
 
 @app.get("/health")
 def health():
@@ -104,7 +119,7 @@ def health():
 @app.get("/youtube/search")
 def search(q: str, limit: int = 5):
     limit=max(1,min(limit,10))
-    out=run_ytdlp(["--dump-json", f"ytsearch{limit}:{q}"])
+    out=run_ytdlp(["--flat-playlist", "--dump-json", f"ytsearch{limit}:{q}"], timeout=60)
     results=[]
     for line in out.splitlines():
         try:
@@ -130,24 +145,150 @@ def info(video_id: str):
             "channel":x.get("channel") or x.get("uploader"),"thumbnail":x.get("thumbnail"),
             "url":x.get("webpage_url")}
 
+# Resolved googlevideo source URLs, cached so replay/resume does not
+# re-run the slow yt-dlp extraction. They expire after a few hours.
+_source_cache = {}
+_source_lock = threading.Lock()
+_source_locks = {}
+
+def _lock_for(video_id):
+    with _source_lock:
+        return _source_locks.setdefault(video_id, threading.Lock())
+
+def resolve_source(video_id):
+    # One extraction per video at a time: /youtube/play pre-extracts in a
+    # background thread, and the device usually fetches /youtube/audio a
+    # few seconds later, while that extraction is still running. Without
+    # this lock the audio request started a second, competing yt-dlp run
+    # instead of waiting for the first one to land in the cache.
+    with _lock_for(video_id):
+        with _source_lock:
+            cached = _source_cache.get(video_id)
+            if cached and time.time() - cached[1] < 4 * 3600:
+                return cached[0]
+        # android_vr extracts in ~15 s on this host vs ~68 s for the default
+        # client chain (ios/web_safari lack the format, tv is DRM-blocked).
+        source = run_ytdlp(["--extractor-args", "youtube:player_client=android_vr",
+                            "--socket-timeout", "10",
+                            "-f", "bestaudio/best", "-g",
+                            f"https://www.youtube.com/watch?v={video_id}"]).strip().splitlines()[0]
+        with _source_lock:
+            _source_cache[video_id] = (source, time.time())
+        return source
+
+def prewarm_source(video_id):
+    try:
+        resolve_source(video_id)
+    except Exception as exc:
+        print(f"source prewarm failed for {video_id}: {exc}", flush=True)
+
+# Downloaded-song cache: play() starts the download in the background
+# while the LLM/device round-trip happens, and audio() streams from the
+# growing file. Repeat plays are instant.
+MUSIC_CACHE_DIR = os.environ.get("MUSIC_CACHE_DIR", "/data/cache/music")
+_music_lock = threading.Lock()
+_music_downloading = set()
+_SEARCH_CACHE_FILE = "/data/cache/search_cache.json"
+try:
+    with open(_SEARCH_CACHE_FILE) as _f:
+        _search_cache = json.load(_f)
+except Exception:
+    _search_cache = {}
+
+def _music_path(video_id):
+    return os.path.join(MUSIC_CACHE_DIR, f"{video_id}_64k.mp3")
+
+def _download_music(video_id):
+    path = _music_path(video_id)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return
+    with _music_lock:
+        if video_id in _music_downloading:
+            return
+        _music_downloading.add(video_id)
+    try:
+        os.makedirs(MUSIC_CACHE_DIR, exist_ok=True)
+        for attempt in range(3):
+            ytdlp = subprocess.Popen(
+                ["yt-dlp", "--no-warnings", "--no-progress", "--no-playlist",
+                 "--js-runtimes", "deno", "--socket-timeout", "10",
+                 "-f", "bestaudio/best", "-o", "-",
+                 f"https://www.youtube.com/watch?v={video_id}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            with open(path + ".part", "wb") as out:
+                proc = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "24000",
+                    "-f", "mp3", "-b:a", "64k", "pipe:1"],
+                    stdin=ytdlp.stdout, stdout=out, stderr=subprocess.DEVNULL)
+                ytdlp.stdout.close()
+                proc.wait()
+            ytdlp.wait()
+            if os.path.exists(path + ".part") and os.path.getsize(path + ".part") > 0:
+                os.replace(path + ".part", path)
+                print(f"music cached: {video_id}", flush=True)
+                return
+            print(f"music download attempt {attempt + 1} empty: {video_id}", flush=True)
+    finally:
+        with _music_lock:
+            _music_downloading.discard(video_id)
+
 @app.get("/youtube/audio/{video_id}")
 def audio(video_id: str):
     valid_id(video_id)
-    source=run_ytdlp(["-f","bestaudio/best","-g",f"https://www.youtube.com/watch?v={video_id}"]).strip().splitlines()[0]
-    proc=subprocess.Popen(["ffmpeg","-hide_banner","-loglevel","error","-i",source,
-        "-vn","-ac","2","-ar","44100","-f","mp3","-b:a","192k","pipe:1"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     def chunks():
-        try:
-            while True:
-                chunk=proc.stdout.read(8192)
-                if not chunk: break
-                yield chunk
-        finally:
-            try: proc.terminate()
-            except Exception: pass
-    return StreamingResponse(chunks(),media_type="audio/mpeg",
-        headers={"Cache-Control":"no-cache","Content-Disposition":f'inline; filename="{video_id}.mp3"'})
+        path = _music_path(video_id)
+        threading.Thread(target=_download_music, args=(video_id,), daemon=True).start()
+        # Wait for the cache file to appear (extraction takes ~20 s),
+        # then stream it, tailing growth until the download finishes.
+        offset = 0
+        # Pacing clock starts at the first audio byte, not at request
+        # time: extraction can take ~20 s, and counting that wait would
+        # grant ~1 MB of burst credit, overflowing the device queues
+        # exactly like the unpaced version.
+        pace_start = None
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            part = path + ".part"
+            current = path if os.path.exists(path) else part
+            if os.path.exists(current):
+                with open(current, "rb") as f:
+                    f.seek(offset)
+                    while True:
+                        chunk = f.read(8192)
+                        if chunk:
+                            offset += len(chunk)
+                            if pace_start is None:
+                                pace_start = time.time()
+                            yield chunk
+                            # Pace to ~4x realtime (96 kbps = 12 KB/s):
+                            # bursting the whole cached file at LAN speed
+                            # overflows the device HTTP/decoder queues and
+                            # the song stutters.
+                            elapsed = time.time() - pace_start
+                            ahead = offset / 24576.0 - elapsed
+                            if ahead > 0:
+                                time.sleep(min(ahead, 2.0))
+                            elif ahead < -2.0:
+                                # Behind schedule (device paused for a
+                                # conversation, or download was slow):
+                                # forgive the backlog beyond 2 s so the
+                                # resume does not burst to catch up.
+                                pace_start += -ahead - 2.0
+                        elif os.path.exists(path):
+                            return
+                        elif time.time() > deadline:
+                            return
+                        else:
+                            time.sleep(0.05)
+            else:
+                with _music_lock:
+                    downloading = video_id in _music_downloading
+                if not downloading and offset == 0:
+                    return  # download failed after retries
+                time.sleep(0.05)
+    return StreamingResponse(chunks(), media_type="audio/mpeg",
+        headers={"Cache-Control": "no-cache",
+                 "Content-Disposition": f'inline; filename="{video_id}_64k.mp3"'})
 
 
 @app.get("/youtube/subtitles/{video_id}")
@@ -263,12 +404,27 @@ def resume():
 
 @app.get("/youtube/play")
 def play(q: str):
-    out = run_ytdlp(["--dump-json", f"ytsearch1:{q}"])
-    lines = out.strip().splitlines()
-    if not lines:
-        raise HTTPException(status_code=404, detail="No result")
-    x = json.loads(lines[0])
+    cached = _search_cache.get(q)
+    if cached:
+        x = cached
+    else:
+        out = run_ytdlp(["--flat-playlist", "--dump-json", f"ytsearch1:{q}"], timeout=60)
+        lines = out.strip().splitlines()
+        if not lines:
+            raise HTTPException(status_code=404, detail="No result")
+        x = json.loads(lines[0])
+        _search_cache[q] = x
+        try:
+            os.makedirs(os.path.dirname(_SEARCH_CACHE_FILE), exist_ok=True)
+            with open(_SEARCH_CACHE_FILE, "w") as _f:
+                json.dump(_search_cache, _f)
+        except Exception:
+            pass
     vid = x.get("id")
+    if vid:
+        # Start downloading now; the device fetches /youtube/audio a
+        # few seconds later and streams from the growing cache file.
+        threading.Thread(target=_download_music, args=(vid,), daemon=True).start()
     return {
         "id": vid,
         "title": x.get("title"),

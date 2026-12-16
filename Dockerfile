@@ -17,7 +17,13 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码
-COPY server.py .
+COPY server.py alarm_server.py .
+
+# Alarm data/cache live on a volume; all alarm times are Asia/Taipei.
+ENV TZ=Asia/Taipei \
+    ALARM_DATA_FILE=/data/alarms.json \
+    ALARM_CACHE_DIR=/data/cache
+RUN mkdir -p /data/cache
 
 EXPOSE 8090
 

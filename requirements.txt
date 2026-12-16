@@ -4,3 +4,5 @@ pydantic>=2.0
 fastapi-mcp>=0.1.0
 mcp==1.30.0
 yt-dlp
+edge-tts>=7.0
+tzdata>=2024.1

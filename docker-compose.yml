@@ -6,6 +6,16 @@ services:
     container_name: xiaozhi-youtube-mcp
     ports:
       - "8090:8090"
+    environment:
+      - TZ=Asia/Taipei
+      # URL the ESP32 uses to fetch alarm TTS; set to this host's LAN IP.
+      - ALARM_PUBLIC_BASE_URL=${ALARM_PUBLIC_BASE_URL:-http://192.168.8.188:8090}
+      # Optional: self-hosted XiaoZhi server endpoint that accepts a
+      # {"type":"notify",...} push. Leave empty for device-pull only.
+      - ALARM_NOTIFY_WEBHOOK_URL=${ALARM_NOTIFY_WEBHOOK_URL:-}
+      - ALARM_NOTIFY_WEBHOOK_TOKEN=${ALARM_NOTIFY_WEBHOOK_TOKEN:-}
+    volumes:
+      - alarm-data:/data
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/health', timeout=2)"]
@@ -25,3 +35,6 @@ services:
     environment:
       - MCP_ENDPOINT=${MCP_ENDPOINT}
     restart: unless-stopped
+
+volumes:
+  alarm-data:
