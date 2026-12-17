@@ -198,7 +198,15 @@ _WEATHER_CODES = {
 
 
 def weather_sentence() -> str:
-    """Best-effort current-weather sentence (Open-Meteo, no API key)."""
+    """Best-effort weather sentence: CWA forecast first (needs
+    CWA_API_KEY), Open-Meteo current conditions as fallback."""
+    try:
+        from weather_cwa import cwa_weather_sentence
+        sentence = cwa_weather_sentence(WEATHER_PLACE)
+        if sentence:
+            return sentence
+    except Exception:
+        pass
     url = (
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={WEATHER_LAT}&longitude={WEATHER_LON}"

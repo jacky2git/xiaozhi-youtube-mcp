@@ -43,6 +43,8 @@ mcp-bridge:
     restart: unless-stopped
 	
 	
+	 - CWA_API_KEY=CWA-你的授權碼			//此行要更改成你的專屬中央氣象署的授權碼
+	
 ##
 
 ## Alarm scheduling + TTS
