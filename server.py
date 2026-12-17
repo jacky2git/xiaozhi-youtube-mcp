@@ -2,7 +2,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-import subprocess, json, re, threading, tempfile, os, glob, html, time
+import subprocess, json, re, threading, tempfile, os, glob, html, time, urllib.request, urllib.parse
 from fastapi_mcp import FastApiMCP  # 新增导入
 
 app = FastAPI(title="XiaoZhi YouTube Server", version="0.4.0")
@@ -291,8 +291,7 @@ def audio(video_id: str):
                  "Content-Disposition": f'inline; filename="{video_id}_64k.mp3"'})
 
 
-@app.get("/youtube/subtitles/{video_id}")
-def subtitles(video_id: str):
+def _subtitles_impl(video_id: str):
     """
     Return publicly available YouTube-provided subtitles as timed cues.
     This endpoint does not bypass YouTube access controls or authentication.
@@ -362,6 +361,77 @@ def subtitles(video_id: str):
         **({"reason": "Subtitle file contained no usable timed cues"} if not cues else {})
     }
 
+
+def _lrclib_lyrics(title, artist):
+    """Fallback synced lyrics from LRCLIB (free, no key) when the
+    YouTube video has no subtitle track (common for official MVs)."""
+    m = re.search(r"[【\[](.+?)[】\]]", title or "")
+    track = (m.group(1) if m else title or "").strip()
+    track = re.split(r"\s+", track)[0] if track else ""
+    artist_name = re.split(r"\s+", (artist or "").strip())[0]
+    if not track:
+        return []
+    queries = [f"{artist_name} {track}".strip(), track]
+    for q in queries:
+        try:
+            url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
+            req = urllib.request.Request(url, headers={"User-Agent": "xiaozhi-youtube-mcp"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                results = json.loads(resp.read().decode())
+        except Exception as exc:
+            print(f"lrclib lookup failed: {exc}", flush=True)
+            return []
+        for item in results or []:
+            synced = item.get("syncedLyrics")
+            if not synced:
+                continue
+            cues = []
+            for line in synced.splitlines():
+                mm = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)", line)
+                if not mm or not mm.group(3).strip():
+                    continue
+                start_ms = int(mm.group(1)) * 60000 + int(float(mm.group(2)) * 1000)
+                cues.append({"start_ms": start_ms, "duration_ms": 0,
+                             "text": mm.group(3).strip()})
+            if cues:
+                for i in range(len(cues) - 1):
+                    cues[i]["duration_ms"] = max(0, cues[i + 1]["start_ms"] - cues[i]["start_ms"])
+                cues[-1]["duration_ms"] = 5000
+                print(f"lrclib lyrics: {q} -> {len(cues)} cues", flush=True)
+                return cues
+    return []
+
+_subtitle_cache_lock = threading.Lock()
+
+@app.get("/youtube/subtitles/{video_id}", include_in_schema=False)
+def subtitles_cached(video_id: str):
+    valid_id(video_id)
+    cache_file = os.path.join(MUSIC_CACHE_DIR, f"{video_id}_subs2.json")
+    if os.path.exists(cache_file):
+        try:
+            with open(cache_file) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    with _subtitle_cache_lock:
+        if os.path.exists(cache_file):
+            with open(cache_file) as f:
+                return json.load(f)
+        result = _subtitles_impl(video_id)
+        if not result.get("available"):
+            cues = _lrclib_lyrics(result.get("title", ""), result.get("artist", ""))
+            if cues:
+                result = {**result, "available": True, "source": "lrclib",
+                          "subtitles": cues}
+                result.pop("reason", None)
+        try:
+            os.makedirs(MUSIC_CACHE_DIR, exist_ok=True)
+            with open(cache_file, "w") as f:
+                json.dump(result, f)
+        except Exception:
+            pass
+        return result
+
 class Track(BaseModel):
     id: str
     title: str = ""
@@ -425,6 +495,7 @@ def play(q: str):
         # Start downloading now; the device fetches /youtube/audio a
         # few seconds later and streams from the growing cache file.
         threading.Thread(target=_download_music, args=(vid,), daemon=True).start()
+        threading.Thread(target=lambda: subtitles_cached(vid), daemon=True).start()
     return {
         "id": vid,
         "title": x.get("title"),
