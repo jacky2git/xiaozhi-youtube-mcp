@@ -17,7 +17,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码
-COPY server.py alarm_server.py weather_cwa.py .
+COPY server.py alarm_server.py weather_cwa.py knowledge_dify.py .
 
 # Alarm data/cache live on a volume; all alarm times are Asia/Taipei.
 ENV TZ=Asia/Taipei \

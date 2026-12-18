@@ -44,6 +44,10 @@ mcp-bridge:
 	
 	
 	 - CWA_API_KEY=CWA-你的授權碼			//此行要更改成你的專屬中央氣象署的授權碼
+	 
+	 - DIFY_API_KEY=Dify 給你的API		//此行要更改成你的專屬API
+     - DIFY_DATASET_ID=Dify 知識庫的ID	//此行要更改成你的專屬 ID
+     - DIFY_API_BASE_URL=https://api.dify.ai/v1
 	
 ##
 

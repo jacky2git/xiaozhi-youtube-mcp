@@ -5,7 +5,7 @@ from pydantic import BaseModel
 import subprocess, json, re, threading, tempfile, os, glob, html, time, urllib.request, urllib.parse
 from fastapi_mcp import FastApiMCP  # 新增导入
 
-app = FastAPI(title="XiaoZhi YouTube Server", version="0.5.0")
+app = FastAPI(title="XiaoZhi YouTube Server", version="0.6.0")
 
 # Alarm scheduling + TTS (see alarm_server.py). Routes must be registered
 # before FastApiMCP wraps the app so alarm_* become MCP tools.
@@ -14,6 +14,9 @@ app.include_router(alarm_router)
 # Central Weather Administration open data (REST + file download).
 from weather_cwa import router as weather_router
 app.include_router(weather_router)
+# Dify knowledge base retrieval (knowledge_search MCP tool).
+from knowledge_dify import router as knowledge_router
+app.include_router(knowledge_router)
 start_alarm_scheduler()
 
 # --- 原有代码（保持不变）---

@@ -8,8 +8,11 @@ services:
       - "8090:8090"
     environment:
       - TZ=Asia/Taipei
-      - CWA_API_KEY=CWA-你的授權碼
+      - CWA_API_KEY=CWA-你的授權碼			//此行要更改成你的專屬中央氣象署的授權碼
       - CWA_DEFAULT_LOCATION=臺北市
+      - DIFY_API_KEY=Dify 給你的API		//此行要更改成你的專屬API
+      - DIFY_DATASET_ID=55281508-236a-47d6-befa-ce04ff4f7554
+      - DIFY_API_BASE_URL=https://api.dify.ai/v1
       # URL the ESP32 uses to fetch alarm TTS; set to this host's LAN IP.
       - ALARM_PUBLIC_BASE_URL=${ALARM_PUBLIC_BASE_URL:-http://192.168.8.188:8090}
       # Optional: self-hosted XiaoZhi server endpoint that accepts a
@@ -18,8 +21,7 @@ services:
       # Central Weather Administration open data. Put the member
       # authorization key in .env next to this file (never commit it):
       #   CWA_API_KEY=CWA-xxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-      - CWA_API_KEY=${CWA_API_KEY:-}
-      - CWA_DEFAULT_LOCATION=${CWA_DEFAULT_LOCATION:-臺北市}
+
       - ALARM_NOTIFY_WEBHOOK_TOKEN=${ALARM_NOTIFY_WEBHOOK_TOKEN:-}
     volumes:
       - alarm-data:/data
