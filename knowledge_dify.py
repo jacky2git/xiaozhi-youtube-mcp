@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -33,7 +34,10 @@ from fastapi import APIRouter, HTTPException, Query
 
 router = APIRouter(tags=["knowledge"])
 
-DEFAULT_DATASET_ID = "55281508-236a-47d6-befa-ce04ff4f7554"
+DEFAULT_DATASET_IDS = [
+    "55281508-236a-47d6-befa-ce04ff4f7554",  # 康軒版國語第三冊（二上）
+    "71a2bd22-1a3a-48b9-8ecb-b835e19da17b",  # 南一版三年級（用戶 2026-12-20 提供）
+]
 DEFAULT_BASE_URL = "https://api.dify.ai/v1"
 # Dify 官方限制 query 最長 250 字元。
 MAX_QUERY_LEN = 250
@@ -55,15 +59,37 @@ def _load_api_key() -> str:
         return ""
 
 
-def _dataset_id() -> str:
-    return os.environ.get("DIFY_DATASET_ID", "").strip() or DEFAULT_DATASET_ID
+def _dataset_ids() -> list[str]:
+    # 新增知識庫不用改程式，二選一：
+    # 1) compose environment 加 DIFY_DATASET_IDS=id1,id2,id3（逗號分隔，
+    #    以此清單為準），重建容器後生效。
+    # 2) 把 ID 一行一個（或逗號分隔）寫進 volume 的
+    #    /data/dify_dataset_ids.txt，docker restart 後生效，不用重建。
+    raw = os.environ.get("DIFY_DATASET_IDS", "").strip()
+    if not raw:
+        try:
+            raw = Path(
+                os.environ.get("DIFY_DATASET_IDS_FILE", "/data/dify_dataset_ids.txt")
+            ).read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = ""
+    if raw:
+        return [x.strip() for x in raw.replace("\n", ",").split(",") if x.strip()]
+    single = os.environ.get("DIFY_DATASET_ID", "").strip()
+    if single:
+        ids = [single]
+        for d in DEFAULT_DATASET_IDS:
+            if d not in ids:
+                ids.append(d)
+        return ids
+    return list(DEFAULT_DATASET_IDS)
 
 
 def _base_url() -> str:
     return (os.environ.get("DIFY_API_BASE_URL", "").strip() or DEFAULT_BASE_URL).rstrip("/")
 
 
-def _retrieve(query: str, top_k: int) -> dict:
+def _retrieve(query: str, top_k: int, dataset_id: str) -> dict:
     key = _load_api_key()
     if not key:
         raise HTTPException(
@@ -75,7 +101,7 @@ def _retrieve(query: str, top_k: int) -> dict:
                 "或寫入容器 volume 的 /data/dify_api_key.txt。"
             ),
         )
-    url = f"{_base_url()}/datasets/{_dataset_id()}/retrieve"
+    url = f"{_base_url()}/datasets/{dataset_id}/retrieve"
     payload = json.dumps(
         {
             "query": query[:MAX_QUERY_LEN],
@@ -138,6 +164,22 @@ def _parse_records(data: dict) -> list[dict]:
     return results
 
 
+# 查詢詞 -> 文件名關鍵字對照：Dify 回傳 score 常為 0.0 無法跨庫排序，
+# 用版本/冊別關鍵字把對應文件排前面（南一版三上第五冊 vs 康軒第三冊）。
+_DOC_HINTS = [
+    (("南一", "三上", "第五冊", "三年級", "3年級", "三年", "3年"), ("南一", "三上", "第五冊")),
+    (("康軒", "二上", "第三冊", "二年級", "2年級", "二年", "2年"), ("第三冊", "康軒")),
+]
+
+
+def _doc_boost(query: str, doc_name: str) -> int:
+    boost = 0
+    for query_words, doc_words in _DOC_HINTS:
+        if any(w in query for w in query_words) and any(w in doc_name for w in doc_words):
+            boost += 10
+    return boost
+
+
 @router.get("/knowledge/search", operation_id="knowledge_search")
 def knowledge_search(
     query: str = Query(..., description="要查詢知識庫的問題或關鍵字"),
@@ -152,13 +194,24 @@ def knowledge_search(
     query = (query or "").strip()
     if not query:
         raise HTTPException(status_code=400, detail="query 不可為空。")
-    data = _retrieve(query, top_k)
-    results = _parse_records(data)
+    results: list[dict] = []
+    errors: list[str] = []
+    for dataset_id in _dataset_ids():
+        try:
+            for r in _parse_records(_retrieve(query, top_k, dataset_id)):
+                r["dataset_id"] = dataset_id
+                results.append(r)
+        except HTTPException as exc:
+            errors.append(f"{dataset_id}: {exc.detail}")
+    if not results and errors and len(errors) == len(_dataset_ids()):
+        raise HTTPException(status_code=502, detail="; ".join(errors))
+    results.sort(key=lambda r: (_doc_boost(query, r.get("document") or ""), r.get("score") or 0), reverse=True)
     return {
         "query": query,
-        "dataset_id": _dataset_id(),
-        "count": len(results),
-        "results": results,
+        "dataset_ids": _dataset_ids(),
+        "count": len(results[:top_k]),
+        "results": results[:top_k],
+        "errors": errors,
     }
 
 
@@ -192,17 +245,74 @@ def _api_get(path: str, params: dict | None = None) -> dict:
 
 def _list_documents() -> list[dict]:
     docs: list[dict] = []
-    page = 1
-    while page <= 10:
-        data = _api_get(
-            f"/datasets/{_dataset_id()}/documents", {"page": page, "limit": 100}
-        )
-        batch = data.get("data") or []
-        docs.extend(batch)
-        if not data.get("has_more") or not batch:
-            break
-        page += 1
+    for dataset_id in _dataset_ids():
+        page = 1
+        while page <= 10:
+            data = _api_get(
+                f"/datasets/{dataset_id}/documents", {"page": page, "limit": 100}
+            )
+            batch = data.get("data") or []
+            for d in batch:
+                d["_dataset_id"] = dataset_id
+            docs.extend(batch)
+            if not data.get("has_more") or not batch:
+                break
+            page += 1
     return docs
+
+
+def _extract_section(full_text: str, title: str) -> str:
+    """從全冊文字中切出 title 章節（例如「第三課」）。
+
+    各版本格式不同（康軒「第三課〈走過小巷〉」+基本資訊；南一可能
+    「第三課：…」+課文全文），改用評分：title 出現處其後 300 字內有
+    基本資訊/課文全文/課文大意/生字 等章節關鍵字加分，總覽/目次/
+    問答上下文扣分，取最高分且 >0 者為章節起點；結束於下一個同樣
+    有章節關鍵字的「第X課」標題。切不出來回空字串，呼叫端改回全文。
+    """
+    keywords = ("基本資訊", "課文全文", "課文大意", "課文內容", "生字", "重點詞語")
+
+    def score(pos: int) -> int:
+        window = full_text[pos : pos + 120]
+        before = full_text[max(0, pos - 120) : pos]
+        sc = sum(2 for k in keywords if k in window)
+        if "基本資訊" in full_text[pos : pos + 60]:
+            sc += 6
+        if pos == 0 or full_text[pos - 1] in "\n【#*":
+            sc += 3
+        if any(k in before for k in ("總覽", "目次", "目錄", "問答", "**問**")):
+            sc -= 6
+        if "問" in window[:40] or window.startswith(title + "〈") is False and "：" in window[:10] and "課文" not in window:
+            pass
+        return sc
+
+    candidates = [m.start() for m in re.finditer(re.escape(title), full_text)]
+    if not candidates:
+        return ""
+    # 依分數高到低逐個候選試切；問答集在文末的提及可能分數高但切出
+    # 來的段落太短，跳過換下一個，不要直接放棄回全文。
+    for best_score, start in sorted(
+        ((score(p), p) for p in candidates), key=lambda x: (x[0], -x[1]), reverse=True
+    ):
+        if best_score <= 0:
+            break
+        end = len(full_text)
+        for m in re.finditer(
+            r"第[一二三四五六七八九十百0-9]+課|閱讀列車|閱讀階梯|附錄",
+            full_text[start + len(title) :],
+        ):
+            pos = start + len(title) + m.start()
+            if m.group(0) == title or pos - start < 200:
+                # 標題本身常帶「與〈閱讀列車…〉」，章節結束點至少在
+                # 起點 200 字之後，避免把標題裡的閱讀列車當結束。
+                continue
+            if score(pos) > 0:
+                end = pos
+                break
+        section = full_text[start:end].strip()
+        if len(section) > 200:
+            return section
+    return ""
 
 
 @router.get("/knowledge/documents", operation_id="knowledge_documents")
@@ -215,7 +325,7 @@ def knowledge_documents():
     return {
         "count": len(docs),
         "documents": [
-            {"id": d.get("id"), "name": d.get("name")} for d in docs
+            {"id": d.get("id"), "name": d.get("name"), "dataset_id": d.get("_dataset_id")} for d in docs
         ],
     }
 
@@ -237,9 +347,19 @@ def knowledge_read(
         raise HTTPException(status_code=400, detail="title 不可為空。")
     docs = _list_documents()
     matched = [d for d in docs if title in (d.get("name") or "")]
+    matched.sort(key=lambda d: _doc_boost(title, d.get("name") or ""), reverse=True)
+    if not matched and _doc_boost(title, "南一三上第五冊") + _doc_boost(title, "第三冊康軒") > 0:
+        # title 帶版本/冊別（如「南一版第三課」）但文件名對不上：
+        # 依關鍵字優先序排全部文件，後面逐份試切章節。
+        matched = sorted(docs, key=lambda d: _doc_boost(title, d.get("name") or ""), reverse=True)
     if not matched:
         # 文件名對不上時，退回檢索找最相關文件再讀全文。
-        results = _parse_records(_retrieve(title, 5))
+        results = []
+        for dataset_id in _dataset_ids():
+            try:
+                results.extend(_parse_records(_retrieve(title, 5, dataset_id)))
+            except HTTPException:
+                pass
         names = [r["document"] for r in results if r["document"]]
         matched = [d for d in docs if d.get("name") in names]
     if not matched:
@@ -254,7 +374,7 @@ def knowledge_read(
     page = 1
     while page <= 20:
         data = _api_get(
-            f"/datasets/{_dataset_id()}/documents/{doc.get('id')}/segments",
+            f"/datasets/{doc.get('_dataset_id')}/documents/{doc.get('id')}/segments",
             {"page": page, "limit": 100},
         )
         batch = data.get("data") or []
@@ -268,6 +388,14 @@ def knowledge_read(
         for s in segments
         if (s.get("content") or "").strip()
     )
+    # 全冊型文件（單一文件含多課）: title 是「第三課」這類章節名時，
+    # 定位到該章節標題，只回該章節到下一章節之前，避免從全冊開頭念。
+    import re as _re
+
+    _m = _re.search(r"第[一二三四五六七八九十百0-9]+課", title)
+    section = _extract_section(full_text, _m.group(0) if _m else title)
+    if section:
+        full_text = section
     chunk = full_text[offset : offset + max_chars]
     next_offset = offset + len(chunk)
     return {
@@ -281,3 +409,91 @@ def knowledge_read(
         "has_more": next_offset < len(full_text),
         "text": chunk,
     }
+
+
+# --- 課文朗讀音檔播放 -------------------------------------------------
+# 章節文字裡常有朗讀音檔連結（南一版：Google Drive 的 L3.mp3 等）。
+# knowledge_audio(title) 擷取連結，回 audio_url 指向本伺服器代理端點；
+# LLM 拿到後呼叫裝置 self.audio.play_url 播放。代理端點負責把 Drive
+# 分享連結轉直連下載並快取到 /data/cache/lesson/，裝置只連區網。
+
+
+def _extract_audio_link(text: str) -> str:
+    m = re.search(r"https://drive\.google\.com/file/d/([\w-]+)", text)
+    if m:
+        return f"drive:{m.group(1)}"
+    m = re.search(r"https?://[^\s)\]]+\.(?:mp3|ogg|m4a|wav)(?:\?[^\s)\]]*)?", text, re.I)
+    if m:
+        return m.group(0)
+    return ""
+
+
+@router.get("/knowledge/audio_link", operation_id="knowledge_audio")
+def knowledge_audio(
+    title: str = Query(..., description="要播放朗讀音檔的課次，例如「南一版第三課」"),
+):
+    """取得某課課文朗讀音檔的播放網址。
+
+    當使用者要求「播放朗讀音檔」「播第三課朗讀」時呼叫此工具；
+    回傳 audio_url 後，必須再呼叫裝置的 self.audio.play_url 工具，
+    以該 audio_url 播放，不要只把網址念出來。found 為 false 表示
+    該課沒有朗讀音檔連結，請據實告知。
+    """
+    result = knowledge_read(title=title, offset=0, max_chars=12000)
+    if not result.get("found"):
+        return {"title": title, "found": False, "audio_url": ""}
+    link = _extract_audio_link(result.get("text") or "")
+    if not link:
+        return {
+            "title": title,
+            "found": False,
+            "document": result.get("document"),
+            "audio_url": "",
+            "note": "此章節沒有朗讀音檔連結。",
+        }
+    import urllib.parse
+
+    base = os.environ.get("ALARM_PUBLIC_BASE_URL", "http://192.168.8.188:8090").rstrip("/")
+    audio_url = f"{base}/knowledge/audio/{urllib.parse.quote(link, safe='')}.mp3"
+    return {
+        "title": title,
+        "found": True,
+        "document": result.get("document"),
+        "audio_url": audio_url,
+    }
+
+
+@router.get("/knowledge/audio/{link}.mp3", include_in_schema=False)
+def knowledge_audio_file(link: str):
+    """代理下載朗讀音檔（Drive 直連或一般 mp3 連結），快取後回傳。"""
+    import hashlib
+    import urllib.parse
+
+    from fastapi.responses import FileResponse
+
+    link = urllib.parse.unquote(link)
+    cache_dir = Path(os.environ.get("LESSON_AUDIO_CACHE_DIR", "/data/cache/lesson"))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / (hashlib.sha256(link.encode()).hexdigest()[:24] + ".mp3")
+    if not cache_file.exists() or cache_file.stat().st_size == 0:
+        if link.startswith("drive:"):
+            url = f"https://drive.google.com/uc?export=download&id={link[6:]}"
+        elif link.startswith(("http://", "https://")):
+            url = link
+        else:
+            raise HTTPException(status_code=400, detail="不支援的音檔連結。")
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read()
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise HTTPException(
+                status_code=502, detail=f"下載朗讀音檔失敗：{exc.__class__.__name__}。"
+            ) from exc
+        if len(data) < 1024 or data[:1] == b"<":
+            raise HTTPException(
+                status_code=502,
+                detail="朗讀音檔下載到的不是音訊（Drive 檔案可能未公開分享）。",
+            )
+        cache_file.write_bytes(data)
+    return FileResponse(cache_file, media_type="audio/mpeg")
