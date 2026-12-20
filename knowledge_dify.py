@@ -156,7 +156,7 @@ def _parse_records(data: dict) -> list[dict]:
         document = segment.get("document") or {}
         results.append(
             {
-                "content": content[:MAX_SEGMENT_LEN],
+                "content": _zhuyin_to_spoken(content[:MAX_SEGMENT_LEN]),
                 "document": document.get("name") or record.get("title") or "",
                 "score": record.get("score"),
             }
@@ -178,6 +178,46 @@ def _doc_boost(query: str, doc_name: str) -> int:
         if any(w in query for w in query_words) and any(w in doc_name for w in doc_words):
             boost += 10
     return boost
+
+
+# 注音符號轉可朗讀漢字：小智 TTS 唸不出 ㄅㄆㄇㄈ 等符號，
+# 回傳給 LLM 的文字先轉成同音漢字（ㄅ→玻、ㄆ→坡…），聲調符號
+# 轉「二聲/三聲/四聲/輕聲」，拼音串逐字轉（ㄑㄧㄝˊ→欺、衣、耶、二聲）。
+_ZHUYIN_SPOKEN = {
+    "ㄅ": "玻", "ㄆ": "坡", "ㄇ": "摸", "ㄈ": "佛", "ㄉ": "得", "ㄊ": "特",
+    "ㄋ": "訥", "ㄌ": "勒", "ㄍ": "哥", "ㄎ": "科", "ㄏ": "喝", "ㄐ": "基",
+    "ㄑ": "欺", "ㄒ": "西", "ㄓ": "知", "ㄔ": "吃", "ㄕ": "詩", "ㄖ": "日",
+    "ㄗ": "資", "ㄘ": "雌", "ㄙ": "思", "ㄧ": "衣", "ㄨ": "烏", "ㄩ": "魚",
+    "ㄚ": "啊", "ㄛ": "喔", "ㄜ": "鵝", "ㄝ": "耶", "ㄞ": "哀", "ㄟ": "欸",
+    "ㄠ": "熬", "ㄡ": "歐", "ㄢ": "安", "ㄣ": "恩", "ㄤ": "昂", "ㄥ": "哼",
+    "ㄦ": "兒", "ˊ": "二聲", "ˇ": "三聲", "ˋ": "四聲", "˙": "輕聲",
+}
+
+
+def _zhuyin_to_spoken(text: str) -> str:
+    if not any(c in text for c in _ZHUYIN_SPOKEN):
+        return text
+    # 多注音組合（拼音）要念拼讀結果：生字格式多為「表（ㄅㄧㄠˇ）」，
+    # 前面的漢字就是拼讀結果，轉成「表，玻、衣、熬、三聲，拼起來念表」。
+    text = re.sub(
+        r"([\u4e00-\u9fff])（([ㄅ-ㄩˊˇˋ˙]{2,})）",
+        lambda m: m.group(1) + "（" + m.group(2) + "，拼起來念" + m.group(1) + "）",
+        text,
+    )
+    out = []
+    i = 0
+    while i < len(text):
+        if text[i] in _ZHUYIN_SPOKEN:
+            # 連續注音串逐字轉，字間加頓號方便朗讀停頓。
+            run = []
+            while i < len(text) and text[i] in _ZHUYIN_SPOKEN:
+                run.append(_ZHUYIN_SPOKEN[text[i]])
+                i += 1
+            out.append("、".join(run))
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
 
 
 @router.get("/knowledge/search", operation_id="knowledge_search")
@@ -338,9 +378,11 @@ def knowledge_read(
 ):
     """讀取知識庫某份文件的完整內容（依段落順序合併），不是片段檢索。
 
-    當使用者要求「念第一課」「讀某文件全文」時呼叫此工具，依回傳的
-    text 逐字念出；若 has_more 為 true，念完後以 next_offset 續讀下一段，
-    直到讀完為止，不要只念片段就停。
+    當使用者要求「念第一課」「讀某文件全文」「念生字注音」時呼叫此工具，
+    依回傳的 text 逐字念出，不可摘要、不可省略任何部分；text 裡頓號
+    分隔的「玻、衣、熬、三聲」這類是生字拼音，必須逐字念出，
+    不可跳過或只念生字本身。若 has_more 為 true，念完後以
+    next_offset 續讀下一段，直到讀完為止，不要只念片段就停。
     """
     title = (title or "").strip()
     if not title:
@@ -407,7 +449,8 @@ def knowledge_read(
         "offset": offset,
         "next_offset": next_offset if next_offset < len(full_text) else None,
         "has_more": next_offset < len(full_text),
-        "text": chunk,
+        "text": _zhuyin_to_spoken(chunk),
+        "朗讀指示": "逐字念出 text 全部內容，含頓號分隔的生字拼音（如玻、衣、熬、三聲），不可摘要或省略。",
     }
 
 
